@@ -16,3 +16,22 @@ actions:
     topic: /right/arm/end_effector_pose_cmd
   actions_hand:
     topic: /right/hand/policy_output
+    
+runtime_patches:
+  max_observation_age: 0.35
+  recheck_age_after_forward: false
+  max_future_obs_age: 0.05
+  # [PATCH v8] hand averaged mostly from the newest plan (arm keeps the run's k). null = old behaviour.
+  # 05/12 replay: k 1.0 removed 6/7 early closes, few extra open/close blips (k 2+ adds many).
+  hand_aggr_k: 1.0
+  arm_safety:
+    enabled: true
+    # caps widened 05/12 for cmdarm policies: demos lead p90 15 cm, press down to -10 cm, rot p90 33 deg
+    max_lead_m: 0.12
+    max_push_down_m: 0.06
+    max_rot_lead_deg: 40.0
+    box_min: null        # poi: percentili delle demo meno 3 cm (vedi sotto)
+    box_max: null
+  auto_home:
+    enabled: false       # true solo se i TA dicono che si può
+    timeout_s: 20.0
