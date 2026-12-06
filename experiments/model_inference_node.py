@@ -32,6 +32,30 @@ the inference config yaml (all keys optional, defaults shown):
       open_deg: 30.0              # mean below this for release_steps steps -> latch released
       release_steps: 5            # 5 steps = 0.5 s at 10 Hz
 
+[PATCH v9] (06/12) policy switch by cube colour (fallback for subtask 2)
+    policy_switch:
+      enabled: false
+      policies:                   # one single-colour policy per colour; a missing colour keeps the base policy
+        red: /path/to/red_ft_cmdarm_v1/checkpoints/checkpoint_40.pth
+        blue: /path/to/blue_ft_cmdarm_v1/checkpoints/checkpoint_40.pth
+        yellow: /path/to/act_crop_rec_cont_3_cmdarm/checkpoints/checkpoint_120.pth
+      camera: side_view_images    # camera NAME (from camera_names) used for the colour detection (front view)
+      consecutive: 4              # same colour in this many consecutive new frames -> decided
+      window_s: 4.0               # no decision within this time after 'start' -> base policy keeps running
+      preload: true               # load all colour policies at startup (false: load on first use, blocks ~s)
+      select: detector            # detector: colour from the camera (subtask 2, single cube)
+                                  # command: colour from command_topic (bonus: target colour is given);
+                                  #   the colour policy runs from 'start' on, no detection; 'start' is
+                                  #   refused until a colour with a configured policy has been received
+      command_topic: /task_command/color   # std_msgs/String red|blue|yellow (select: command only)
+    select: detector -> On 'start' the BASE policy (policy_ckpt_path, e.g. the all-colours policy) runs, while every new frame
+    of `camera` goes through a colour detector (HSV thresholds, cube = compact blob on the wooden table;
+    no learned parts). Once one colour is seen in `consecutive` consecutive frames, the node switches to
+    that colour's policy (reset, fresh aggregation buffer) until 'stop'. 'start' / 'reset' go back to the
+    base policy and a new detection. The decision is logged ("[PATCH v9] ...").
+    Offline (312 recorded single-cube demos, first 4 s, 4 consecutive frames): 294 correct, 0 wrong,
+    18 undecided (cube hidden under the hand) -> undecided keeps the base policy.
+
 [PATCH v8] (05/12) hand weighting in temporal aggregation
     hand_aggr_k: null             # only with policy_aggregator_cfg type temporal_aggr (run config.yaml).
                                   # null = hand averaged like the arm (same k). A larger k weights the
@@ -576,6 +600,125 @@ class NudgeMotion:
         return cmd, "moving"
 
 
+# >>> [PATCH v9] cube colour detector and switch (no ROS dependencies)
+
+# OpenCV HSV: H in [0,180), S,V in [0,255]
+HSV_RANGES = {
+    "red": [((0, 120, 60), (8, 255, 255)), ((170, 120, 60), (180, 255, 255))],
+    "blue": [((88, 110, 40), (112, 255, 255))],
+    "yellow": [((21, 140, 150), (34, 255, 255))],
+}
+WOOD = ((11, 110, 60), (20, 255, 215))  # table surface
+TABLE_ERODE = 4  # px at WORK_W; negative = grow the table area
+WORK_W = 480  # images are resized to this width (keeps aspect)
+
+
+def table_mask(hsv):
+    """Convex hull of the largest wood-coloured region, slightly eroded (None if no table found)."""
+    wood = cv2.inRange(hsv, np.array(WOOD[0], np.uint8), np.array(WOOD[1], np.uint8))
+    wood = cv2.morphologyEx(wood, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(wood, 8)
+    if n < 2:
+        return None
+    i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    if stats[i, cv2.CC_STAT_AREA] < 0.08 * wood.size:
+        return None
+    pts = np.column_stack(np.nonzero(lab == i))[:, ::-1].astype(np.int32)
+    hull = cv2.convexHull(pts)
+    m = np.zeros_like(wood)
+    cv2.fillConvexPoly(m, hull, 255)
+    k = np.ones((2 * abs(TABLE_ERODE) + 1,) * 2, np.uint8)
+    return cv2.erode(m, k) if TABLE_ERODE >= 0 else cv2.dilate(m, k)
+
+
+def _blobs(mask, img_area, min_frac, max_frac, border):
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(mask, 8)
+    h, w = mask.shape
+    out = []
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if not (min_frac * img_area <= area <= max_frac * img_area):
+            continue
+        fill = area / float(bw * bh)
+        aspect = max(bw, bh) / max(1, min(bw, bh))
+        if fill < 0.45 or aspect > 2.5:
+            continue  # not compact
+        out.append({"area": int(area), "center": (float(cent[i][0]), float(cent[i][1])), "fill": round(fill, 2)})
+    return out
+
+
+def detect_cube_color(img_rgb, min_frac=0.0008, max_frac=0.02, border=2, ratio=2.0):
+    h0, w0 = img_rgb.shape[:2]
+    s = WORK_W / float(w0)
+    img = cv2.resize(img_rgb, (WORK_W, int(round(h0 * s))), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    kernel = np.ones((3, 3), np.uint8)
+    area = img.shape[0] * img.shape[1]
+    table = table_mask(hsv)
+    if table is None:
+        return None, {"reason": "no table found"}
+    found = {}
+    for c, ranges in HSV_RANGES.items():
+        m = np.zeros(img.shape[:2], np.uint8)
+        for lo, hi in ranges:
+            m |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+        m = cv2.morphologyEx(m & table, cv2.MORPH_OPEN, kernel)  # only on the table
+        b = _blobs(m, area, min_frac, max_frac, border)
+        if b:
+            found[c] = max(b, key=lambda x: x["area"])
+    info = {"candidates": {c: v["area"] for c, v in found.items()}}
+    if not found:
+        return None, info
+    ranked = sorted(found.items(), key=lambda kv: -kv[1]["area"])
+    if len(ranked) > 1 and ranked[0][1]["area"] < ratio * ranked[1][1]["area"]:
+        info["reason"] = "ambiguous"
+        return None, info
+    info["blob"] = ranked[0][1]
+    return ranked[0][0], info
+
+
+class CubeColourSwitch:
+    """[PATCH v9] Decides the cube colour from consecutive frames after 'start' (pure python, testable offline)."""
+    def __init__(self, consecutive=4, window_s=4.0):
+        self.consecutive = int(consecutive)
+        self.window_s = float(window_s)
+        self.reset()
+
+    def reset(self):
+        self.t0 = None
+        self.colour = None        # decided colour
+        self.done = False         # decided, or window over
+        self.streak_colour = None
+        self.streak = 0
+        self.n_frames = 0
+        self.last_key = None
+
+    def update(self, img_rgb, now, frame_key=None):
+        """Feed one frame. Returns the colour once, when it is decided; None otherwise."""
+        if self.done:
+            return None
+        if self.t0 is None:
+            self.t0 = now
+        if now - self.t0 > self.window_s:
+            self.done = True
+            return None
+        if frame_key is not None and frame_key == self.last_key:
+            return None           # same camera frame as last step
+        self.last_key = frame_key
+        self.n_frames += 1
+        colour, _ = detect_cube_color(img_rgb)
+        if colour is None:
+            self.streak_colour, self.streak = None, 0
+            return None
+        self.streak = self.streak + 1 if colour == self.streak_colour else 1
+        self.streak_colour = colour
+        if self.streak >= self.consecutive:
+            self.colour, self.done = colour, True
+            return colour
+        return None
+# <<< [PATCH v9]
+
+
 class CameraListener(Node):
     def __init__(self, camera_topic, name, node):
         self.camera_topic = camera_topic
@@ -870,6 +1013,42 @@ class PolicyPlayerAgent(Node):
         self.policy.reset_policy()
         self.apply_hand_aggr_k(self.hand_aggr_k)  # [PATCH v8]
 
+        # [PATCH v9] policy switch by cube colour
+        self.base_policy = self.policy
+        self.colour_policies = {}
+        self.colour_switch = None
+        sw_cfg = patches.get("policy_switch", {}) or {}
+        if sw_cfg.get("enabled", False):
+            self.switch_paths = {str(c).lower(): os.path.expanduser(str(p))
+                                 for c, p in (sw_cfg.get("policies") or {}).items() if p}
+            unknown = set(self.switch_paths) - set(HSV_RANGES)
+            if unknown:
+                raise ValueError(f"[PATCH v9] unknown colours in policy_switch.policies: {sorted(unknown)}")
+            for c, path in self.switch_paths.items():
+                if not os.path.exists(path):
+                    raise FileNotFoundError(f"[PATCH v9] {c} policy not found: {path}")
+            self.switch_camera = sw_cfg.get("camera", "side_view_images")
+            cams = {cam.name: cam for cam in self.camera_listeners}
+            if self.switch_camera not in cams:
+                raise ValueError(f"[PATCH v9] camera {self.switch_camera!r} not in camera_names {list(cams)}")
+            self.switch_listener = cams[self.switch_camera]
+            self.colour_switch = CubeColourSwitch(sw_cfg.get("consecutive", 4), sw_cfg.get("window_s", 4.0))
+            self.switch_select = str(sw_cfg.get("select", "detector")).lower()
+            if self.switch_select not in ("detector", "command"):
+                raise ValueError(f"[PATCH v9] policy_switch.select must be detector or command, not {self.switch_select!r}")
+            self.commanded_colour = None
+            if self.switch_select == "command":
+                self.switch_command_topic = sw_cfg.get("command_topic", "/task_command/color")
+                self.switch_command_sub = self.create_subscription(
+                    ROSString, self.switch_command_topic, self.switch_command_callback, 10)
+            if sw_cfg.get("preload", True):
+                for c in self.switch_paths:
+                    self.load_colour_policy(c)
+            self.get_logger().info(
+                f"[PATCH v9] policy switch ON ({self.switch_select}): base {self.policy_ckpt_path}, colour policies "
+                f"{self.switch_paths}, camera {self.switch_camera}, {self.colour_switch.consecutive} frames, "
+                f"window {self.colour_switch.window_s} s")
+
         # --- State variables ---
         self.running_policy = False
         self.log_file = None
@@ -897,6 +1076,9 @@ class PolicyPlayerAgent(Node):
                 self.get_logger().warn("Arm initialization is pending or failed. Finish it, retry init_arm, or reset.")
                 return
             if not self.running_policy:
+                if not self.policy_switch_ready():  # [PATCH v9]
+                    return
+                self.reset_policy_switch()  # [PATCH v9]
                 self.start_logging()
                 self.policy.reset_policy()
                 self.policy_stamp = None
@@ -914,6 +1096,7 @@ class PolicyPlayerAgent(Node):
             if self.running_policy or self.arm_init_deadline is not None:
                 self.get_logger().warn("Stop policy execution or arm initialization before resetting.")
                 return
+            self.reset_policy_switch()  # [PATCH v9]
             self.policy.reset_policy()
             self.policy_stamp = None
             self.arm_init_failed = False
@@ -926,6 +1109,84 @@ class PolicyPlayerAgent(Node):
             rclpy.try_shutdown()
         else:
             self.get_logger().warn(f"Unknown command: {command}")
+
+    def load_colour_policy(self, colour):
+        """[PATCH v9] Load (once) the single-colour policy for `colour`."""
+        if colour not in self.colour_policies:
+            self.get_logger().info(f"[PATCH v9] loading {colour} policy {self.switch_paths[colour]}")
+            pol = get_policy_from_ckpt(self.switch_paths[colour])
+            pol.reset_policy()
+            base, self.policy = self.policy, pol
+            try:
+                self.apply_hand_aggr_k(self.hand_aggr_k)  # [PATCH v8] same hand weighting as the base policy
+            finally:
+                self.policy = base
+            self.colour_policies[colour] = pol
+        return self.colour_policies[colour]
+
+    def switch_command_callback(self, msg):
+        """[PATCH v9] select: command -> remember the commanded target colour (used at the next 'start')."""
+        colour = msg.data.strip().lower()
+        if colour not in self.switch_paths:
+            self.get_logger().error(f"[PATCH v9] commanded colour {colour!r} has no policy; configured: {list(self.switch_paths)}")
+            return
+        if colour != self.commanded_colour:
+            self.commanded_colour = colour
+            note = " (applies at the next 'start')" if self.running_policy else ""
+            self.get_logger().info(f"[PATCH v9] target colour set to {colour.upper()}{note}")
+
+    def policy_switch_ready(self):
+        """[PATCH v9] select: command -> 'start' needs a commanded colour first."""
+        if self.colour_switch is None or self.switch_select != "command":
+            return True
+        if self.commanded_colour is None:
+            self.get_logger().warn(
+                f"[PATCH v9] not starting: no target colour yet. Publish red|blue|yellow on {self.switch_command_topic}")
+            return False
+        return True
+
+    def reset_policy_switch(self):
+        """[PATCH v9] Back to the base policy and a fresh colour detection (detector), or straight to the
+        commanded colour's policy (command)."""
+        if self.colour_switch is None:
+            return
+        self.colour_switch.reset()
+        if self.switch_select == "command" and self.commanded_colour is not None:
+            pol = self.load_colour_policy(self.commanded_colour)
+            pol.reset_policy()
+            self.policy = pol
+            self.colour_switch.colour, self.colour_switch.done = self.commanded_colour, True
+            self.get_logger().info(f"[PATCH v9] running the {self.commanded_colour} policy (commanded colour)")
+            return
+        self.policy = self.base_policy
+
+    def update_policy_switch(self):
+        """[PATCH v9] Feed the newest frame to the detector; switch policy once the colour is decided."""
+        sw = self.colour_switch
+        if sw is None or sw.done:
+            return
+        msg, stamp = self.switch_listener.get_im()
+        if msg is None:
+            return
+        key = (stamp.sec, stamp.nanosec) if stamp is not None else None
+        colour = sw.update(self.bridge.imgmsg_to_cv2(msg, "rgb8"), time.monotonic(), key)
+        if colour is None:
+            if sw.done:
+                self.get_logger().warn(
+                    f"[PATCH v9] no cube colour decided within {sw.window_s} s ({sw.n_frames} frames): "
+                    f"base policy keeps running")
+            return
+        if colour not in self.switch_paths:
+            self.get_logger().warn(
+                f"[PATCH v9] detected {colour}, no {colour} policy configured: base policy keeps running")
+            return
+        pol = self.load_colour_policy(colour)
+        pol.reset_policy()
+        self.policy = pol
+        self.policy_stamp = None
+        self.get_logger().info(
+            f"[PATCH v9] cube colour {colour.upper()} after {sw.n_frames} frames "
+            f"({time.monotonic() - sw.t0:.1f} s): switched to the {colour} policy")
 
     def reset_patch_state(self):
         """[PATCH] Clear the latch, counters and stall detector."""
@@ -1453,6 +1714,7 @@ class PolicyPlayerAgent(Node):
             self.run_nudge()
             return
 
+        self.update_policy_switch()  # [PATCH v9]
         t_start = time.monotonic()  # [PATCH] timing
         obs_dict, stamp_dict = self.get_current_observations()
         t_obs = time.monotonic()
